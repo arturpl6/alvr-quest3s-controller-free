@@ -42,12 +42,16 @@ In **ALVR Dashboard → Settings → Headset → Controllers**:
 
 ---
 
-## Hand Joystick Auto-Calibration (Included in `alvr_quest3s_hand_calibration.patch`)
+## Hand Joystick & Gesture Per-Action Calibration (Included in `alvr_quest3s_hand_calibration.patch`)
 1. Open **ALVR Dashboard → Debug** tab while connected in SteamVR (with **Hand skeleton: ON**, **SteamVR Input 2.0: OFF**, **Hand tracking interaction: ON**).
-2. Click **Auto-Calibrate Hand Joystick**:
-   - **Phase 1 (3.5s):** Hold a relaxed fist with your thumb resting naturally on the side of your index finger (captures neutral X/Y center offsets and resting jitter deadzone).
-   - **Phase 2 (5.5s):** Keep your fist closed and slide your thumb **LEFT, RIGHT, FORWARD, and BACKWARD** (captures independent `joystick_range` and `joystick_range_vertical`).
-3. Calibrated values are automatically saved to `session.json` and applied live without restarting SteamVR.
+2. Click any individual action button under **Left Hand** or **Right Hand**:
+   - **Joystick:** `Neutral Fist (joystick center)`, `Thumb Forward (+Y)`, `Thumb Backward (-Y)`, `Thumb Left (-X)`, `Thumb Right (+X)`
+   - **Gestures:** `Open Hand (rest thresholds)`, `Index Pinch`, `Middle Pinch`, `Ring Pinch`, `Little Pinch`, `Fist / Grip Curl`
+3. Listen for the **audible cues**:
+   - **3 short countdown beeps** (1 second apart)
+   - **High START beep** → hold or perform the pose for **2.5 seconds**
+   - **Double END beep** on success (or a low tone if too few samples were seen)
+4. Calibrated values are saved per-hand (`left_hand_calibration` / `right_hand_calibration`) directly into `session.json` and applied live without restarting SteamVR.
 
 ---
 

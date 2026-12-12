@@ -1,49 +1,74 @@
 diff --git a/alvr/dashboard/src/dashboard/components/debug.rs b/alvr/dashboard/src/dashboard/components/debug.rs
-index bd2f3099..de31f9ed 100644
+index bd2f3099..f007da4d 100644
 --- a/alvr/dashboard/src/dashboard/components/debug.rs
 +++ b/alvr/dashboard/src/dashboard/components/debug.rs
-@@ -27,5 +27,26 @@ For that, use other means of recording, for example through headset or desktop V
+@@ -27,5 +27,51 @@ For that, use other means of recording, for example through headset or desktop V
          }
      });
  
 +    ui.add_space(16.0);
 +    ui.separator();
 +    ui.add_space(8.0);
-+    ui.heading("Hand Joystick Auto-Calibration (Quest 3S Controller-Free)");
++    ui.heading("Hand Tracking Per-Action Calibration (Quest 3S Controller-Free)");
 +    ui.label(
-+        "Automatically calibrates joystick center offsets, separate X/Y ranges, and deadzone from your live hand skeleton:\n\
-+         1. Click 'Auto-Calibrate Hand Joystick' while connected in SteamVR.\n\
-+         2. Phase 1 (3.5s): Make a relaxed FIST with your thumb resting naturally on your index finger.\n\
-+         3. Phase 2 (5.5s): Keep your fist closed and slide your thumb LEFT, RIGHT, FORWARD, and BACKWARD.\n\
-+         Results are saved directly to session settings (watch the Logs tab or notifications for live prompts).",
++        "Click any action below while connected in SteamVR:\n\
++         • 3 short countdown beeps (1s apart) -> high START beep -> hold/perform pose for 2.5s -> double END beep.\n\
++         • Left and Right hands are calibrated and saved independently into session settings.",
 +    );
 +    ui.add_space(6.0);
-+    ui.horizontal(|ui| {
-+        if ui.button("Auto-Calibrate Hand Joystick").clicked() {
-+            request = Some(ServerRequest::StartHandCalibration);
-+        }
-+        if ui.button("Cancel Calibration").clicked() {
-+            request = Some(ServerRequest::CancelHandCalibration);
++    if ui.button("Cancel Active Calibration").clicked() {
++        request = Some(ServerRequest::CancelHandCalibration);
++    }
++    ui.add_space(8.0);
++
++    let actions: &[(&str, &str)] = &[
++        ("Neutral Fist (joystick center)", "neutral_fist"),
++        ("Thumb Forward (+Y)", "thumb_forward"),
++        ("Thumb Backward (-Y)", "thumb_backward"),
++        ("Thumb Left (-X)", "thumb_left"),
++        ("Thumb Right (+X)", "thumb_right"),
++        ("Open Hand (rest thresholds)", "open_hand"),
++        ("Index Pinch", "index_pinch"),
++        ("Middle Pinch", "middle_pinch"),
++        ("Ring Pinch", "ring_pinch"),
++        ("Little Pinch", "little_pinch"),
++        ("Fist / Grip Curl", "grip_curl"),
++    ];
++
++    ui.columns(2, |cols| {
++        for (col_idx, (title, hand)) in
++            [("Left Hand", "left"), ("Right Hand", "right")].into_iter().enumerate()
++        {
++            cols[col_idx].heading(title);
++            cols[col_idx].add_space(4.0);
++            for (label, action) in actions {
++                if cols[col_idx].button(*label).clicked() {
++                    request = Some(ServerRequest::StartHandCalibration {
++                        hand: hand.to_string(),
++                        action: (*action).to_string(),
++                    });
++                }
++            }
 +        }
 +    });
 +
      request
  }
 diff --git a/alvr/dashboard/src/dashboard/mod.rs b/alvr/dashboard/src/dashboard/mod.rs
-index affa80e5..fee2cfe0 100644
+index affa80e5..d396f900 100644
 --- a/alvr/dashboard/src/dashboard/mod.rs
 +++ b/alvr/dashboard/src/dashboard/mod.rs
 @@ -35,6 +35,8 @@ pub enum ServerRequest {
      InsertIdr,
      StartRecording,
      StopRecording,
-+    StartHandCalibration,
++    StartHandCalibration { hand: String, action: String },
 +    CancelHandCalibration,
      AddFirewallRules,
      RemoveFirewallRules,
      GetDriverList,
 diff --git a/alvr/dashboard/src/data_sources.rs b/alvr/dashboard/src/data_sources.rs
-index c496bacb..71d49214 100644
+index c496bacb..165f99c2 100644
 --- a/alvr/dashboard/src/data_sources.rs
 +++ b/alvr/dashboard/src/data_sources.rs
 @@ -310,7 +310,9 @@ impl DataSources {
@@ -52,17 +77,22 @@ index c496bacb..71d49214 100644
                                  | ServerRequest::StartRecording
 -                                | ServerRequest::StopRecording => {
 +                                | ServerRequest::StopRecording
-+                                | ServerRequest::StartHandCalibration
++                                | ServerRequest::StartHandCalibration { .. }
 +                                | ServerRequest::CancelHandCalibration => {
                                      warn!(
                                          "Cannot perform action, streamer (SteamVR) is not connected."
                                      )
-@@ -372,6 +374,12 @@ impl DataSources {
+@@ -372,6 +374,17 @@ impl DataSources {
                                  ServerRequest::InsertIdr => post("insert-idr"),
                                  ServerRequest::StartRecording => post("recording/start"),
                                  ServerRequest::StopRecording => post("recording/stop"),
-+                                ServerRequest::StartHandCalibration => {
-+                                    post("hand-calibration/start")
++                                ServerRequest::StartHandCalibration { hand, action } => {
++                                    post_body(
++                                        &rq,
++                                        &base_uri,
++                                        "hand-calibration/start",
++                                        Some((hand, action)),
++                                    )
 +                                }
 +                                ServerRequest::CancelHandCalibration => {
 +                                    post("hand-calibration/cancel")
@@ -144,61 +174,162 @@ index d5d3823b..943fd1b3 100644
                          {
 diff --git a/alvr/server_core/src/hand_calibration.rs b/alvr/server_core/src/hand_calibration.rs
 new file mode 100644
-index 00000000..7f0342e0
+index 00000000..f58f602a
 --- /dev/null
 +++ b/alvr/server_core/src/hand_calibration.rs
-@@ -0,0 +1,238 @@
-+use alvr_common::{info, warn};
+@@ -0,0 +1,501 @@
++use alvr_common::{HAND_LEFT_ID, info, warn};
 +use alvr_packets::{PathValuePair, parse_path};
 +use serde_json::json;
-+use std::sync::{LazyLock, Mutex};
-+use std::time::{Duration, Instant};
++use std::sync::{
++    LazyLock, Mutex,
++    atomic::{AtomicU64, Ordering},
++};
++use std::time::Duration;
 +
-+const NEUTRAL_DURATION: Duration = Duration::from_millis(3500);
-+const SWEEP_DURATION: Duration = Duration::from_millis(5500);
-+const MIN_SAMPLES: usize = 10;
++const RECORD_DURATION: Duration = Duration::from_millis(2500);
++const MIN_SAMPLES: usize = 8;
 +
-+enum CalibrationPhase {
++#[cfg(windows)]
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn Beep(dw_freq: u32, dw_duration: u32) -> i32;
++}
++
++fn play_tone(freq_hz: u32, duration_ms: u32) {
++    #[cfg(windows)]
++    unsafe {
++        Beep(freq_hz, duration_ms);
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = (freq_hz, duration_ms);
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum HandSide {
++    Left,
++    Right,
++}
++
++impl HandSide {
++    pub fn parse(s: &str) -> Option<Self> {
++        match s.to_ascii_lowercase().as_str() {
++            "left" => Some(Self::Left),
++            "right" => Some(Self::Right),
++            _ => None,
++        }
++    }
++
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::Left => "left",
++            Self::Right => "right",
++        }
++    }
++
++    pub fn config_prefix(self) -> &'static str {
++        match self {
++            Self::Left => {
++                "session_settings.headset.controllers.content.hand_tracking_interaction.content.left_hand_calibration"
++            }
++            Self::Right => {
++                "session_settings.headset.controllers.content.hand_tracking_interaction.content.right_hand_calibration"
++            }
++        }
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum CalibrationAction {
++    NeutralFist,
++    ThumbForward,
++    ThumbBackward,
++    ThumbLeft,
++    ThumbRight,
++    OpenHand,
++    IndexPinch,
++    MiddlePinch,
++    RingPinch,
++    LittlePinch,
++    GripCurl,
++}
++
++impl CalibrationAction {
++    pub fn parse(s: &str) -> Option<Self> {
++        match s.to_ascii_lowercase().as_str() {
++            "neutral_fist" => Some(Self::NeutralFist),
++            "thumb_forward" => Some(Self::ThumbForward),
++            "thumb_backward" => Some(Self::ThumbBackward),
++            "thumb_left" => Some(Self::ThumbLeft),
++            "thumb_right" => Some(Self::ThumbRight),
++            "open_hand" => Some(Self::OpenHand),
++            "index_pinch" => Some(Self::IndexPinch),
++            "middle_pinch" => Some(Self::MiddlePinch),
++            "ring_pinch" => Some(Self::RingPinch),
++            "little_pinch" => Some(Self::LittlePinch),
++            "grip_curl" => Some(Self::GripCurl),
++            _ => None,
++        }
++    }
++
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::NeutralFist => "Neutral Fist (joystick center)",
++            Self::ThumbForward => "Thumb Forward",
++            Self::ThumbBackward => "Thumb Backward",
++            Self::ThumbLeft => "Thumb Left",
++            Self::ThumbRight => "Thumb Right",
++            Self::OpenHand => "Open Hand (rest thresholds)",
++            Self::IndexPinch => "Index Pinch",
++            Self::MiddlePinch => "Middle Pinch",
++            Self::RingPinch => "Ring Pinch",
++            Self::LittlePinch => "Little Pinch",
++            Self::GripCurl => "Fist / Grip Curl",
++        }
++    }
++}
++
++pub struct HandFrameSample {
++    pub device_id: u64,
++    pub index_curl: f32,
++    pub grip_curl: f32,
++    pub norm_x_m: f32,
++    pub raw_y_m: f32,
++    pub centered_x_m: f32,
++    pub centered_y_m: f32,
++    pub pinch_surface_m: [f32; 4], // index, middle, ring, little
++    pub curl_surface_m: [f32; 3],  // middle, ring, little
++}
++
++enum CalibrationState {
 +    Idle,
-+    Neutral {
-+        started: Instant,
-+        samples_x: Vec<f32>,
-+        samples_y: Vec<f32>,
++    Countdown {
++        hand: HandSide,
++        action: CalibrationAction,
 +    },
-+    Sweep {
-+        started: Instant,
-+        neutral_x: f32,
-+        neutral_y: f32,
-+        neutral_jitter_m: f32,
-+        dx_samples: Vec<f32>,
-+        dy_samples: Vec<f32>,
++    Recording {
++        hand: HandSide,
++        action: CalibrationAction,
++        samples_a: Vec<f32>,
++        samples_b: Vec<f32>,
 +    },
 +}
 +
-+static STATE: LazyLock<Mutex<CalibrationPhase>> =
-+    LazyLock::new(|| Mutex::new(CalibrationPhase::Idle));
++static STATE: LazyLock<Mutex<CalibrationState>> =
++    LazyLock::new(|| Mutex::new(CalibrationState::Idle));
++static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 +
-+pub fn start() {
-+    let mut state = STATE.lock().unwrap();
-+    *state = CalibrationPhase::Neutral {
-+        started: Instant::now(),
-+        samples_x: Vec::with_capacity(512),
-+        samples_y: Vec::with_capacity(512),
-+    };
-+    info!(
-+        "Hand calibration [1/2]: Make a relaxed FIST with your thumb resting naturally on your index finger (3.5s)..."
-+    );
-+    crate::hand_debug::log_discrete(json!({
-+        "cp": "2_calibration",
-+        "ev": "calibration_started",
-+        "phase": "neutral",
-+    }));
++pub fn is_active() -> bool {
++    !matches!(*STATE.lock().unwrap(), CalibrationState::Idle)
 +}
 +
 +pub fn cancel() {
++    SESSION_GEN.fetch_add(1, Ordering::SeqCst);
 +    let mut state = STATE.lock().unwrap();
-+    if !matches!(*state, CalibrationPhase::Idle) {
-+        *state = CalibrationPhase::Idle;
++    if !matches!(*state, CalibrationState::Idle) {
++        *state = CalibrationState::Idle;
 +        info!("Hand calibration cancelled.");
 +        crate::hand_debug::log_discrete(json!({
 +            "cp": "2_calibration",
@@ -207,8 +338,99 @@ index 00000000..7f0342e0
 +    }
 +}
 +
-+pub fn is_active() -> bool {
-+    !matches!(*STATE.lock().unwrap(), CalibrationPhase::Idle)
++pub fn start(hand_str: &str, action_str: &str) {
++    let Some(hand) = HandSide::parse(hand_str) else {
++        warn!("Invalid calibration hand: {hand_str}");
++        return;
++    };
++    let Some(action) = CalibrationAction::parse(action_str) else {
++        warn!("Invalid calibration action: {action_str}");
++        return;
++    };
++
++    let session_gen = SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
++    {
++        let mut state = STATE.lock().unwrap();
++        *state = CalibrationState::Countdown { hand, action };
++    }
++
++    info!(
++        "Hand calibration [{} - {}]: Get ready! Recording starts after 3 beeps...",
++        hand.as_str(),
++        action.label()
++    );
++    crate::hand_debug::log_discrete(json!({
++        "cp": "2_calibration",
++        "ev": "calibration_countdown",
++        "hand": hand.as_str(),
++        "action": action_str,
++    }));
++
++    std::thread::spawn(move || {
++        // 3 countdown beeps (1 second apart)
++        for step in [3, 2, 1] {
++            if SESSION_GEN.load(Ordering::SeqCst) != session_gen {
++                return;
++            }
++            info!("Calibration starting in {step}...");
++            play_tone(600, 120);
++            std::thread::sleep(Duration::from_millis(880));
++        }
++
++        if SESSION_GEN.load(Ordering::SeqCst) != session_gen {
++            return;
++        }
++
++        // Switch to Recording and play distinct start tone
++        {
++            let mut state = STATE.lock().unwrap();
++            if SESSION_GEN.load(Ordering::SeqCst) != session_gen {
++                return;
++            }
++            *state = CalibrationState::Recording {
++                hand,
++                action,
++                samples_a: Vec::with_capacity(512),
++                samples_b: Vec::with_capacity(512),
++            };
++        }
++        info!(
++            "RECORDING NOW [{} - {}] (2.5s)...",
++            hand.as_str(),
++            action.label()
++        );
++        play_tone(1050, 250);
++
++        std::thread::sleep(RECORD_DURATION);
++
++        if SESSION_GEN.load(Ordering::SeqCst) != session_gen {
++            return;
++        }
++
++        let finished = {
++            let mut state = STATE.lock().unwrap();
++            let current = std::mem::replace(&mut *state, CalibrationState::Idle);
++            match current {
++                CalibrationState::Recording {
++                    hand,
++                    action,
++                    samples_a,
++                    samples_b,
++                } => Some((hand, action, samples_a, samples_b)),
++                _ => None,
++            }
++        };
++
++        if let Some((hand, action, mut samples_a, mut samples_b)) = finished {
++            if apply_calibration(hand, action, &mut samples_a, &mut samples_b) {
++                play_tone(880, 120);
++                std::thread::sleep(Duration::from_millis(60));
++                play_tone(1320, 220);
++            } else {
++                play_tone(300, 350);
++            }
++        }
++    });
 +}
 +
 +fn percentile(values: &mut [f32], p: f32) -> f32 {
@@ -228,163 +450,234 @@ index 00000000..7f0342e0
 +    (v * 10.0).round() / 10.0
 +}
 +
-+/// Called from `HandGestureManager::get_active_gestures` on every hand skeleton frame.
-+/// `norm_x_m` is `raw_x_m * joystick_offset_horizontal_direction` (in meters),
-+/// `raw_y_m` is the vertical projection (in meters).
-+pub fn record_sample(index_curl: f32, grip_curl: f32, norm_x_m: f32, raw_y_m: f32) {
-+    let finished_values: Option<(f32, f32, f32, f32, f32)> = {
-+        let mut state = STATE.lock().unwrap();
-+        match &mut *state {
-+            CalibrationPhase::Idle => return,
-+            CalibrationPhase::Neutral {
-+                started,
-+                samples_x,
-+                samples_y,
-+            } => {
-+                if index_curl >= 0.7 && grip_curl >= 0.45 {
-+                    samples_x.push(norm_x_m);
-+                    samples_y.push(raw_y_m);
-+                }
-+
-+                if started.elapsed() >= NEUTRAL_DURATION {
-+                    if samples_x.len() < MIN_SAMPLES {
-+                        warn!(
-+                            "Hand calibration cancelled: only {} fist samples detected during neutral phase. Hold a closed fist and try again.",
-+                            samples_x.len()
-+                        );
-+                        crate::hand_debug::log_discrete(json!({
-+                            "cp": "2_calibration",
-+                            "ev": "calibration_failed",
-+                            "reason": "insufficient_neutral_samples",
-+                            "sample_count": samples_x.len(),
-+                        }));
-+                        *state = CalibrationPhase::Idle;
-+                        return;
-+                    }
-+
-+                    let neutral_x = percentile(samples_x, 0.5);
-+                    let neutral_y = percentile(samples_y, 0.5);
-+
-+                    let mut jitter: Vec<f32> = samples_x
-+                        .iter()
-+                        .zip(samples_y.iter())
-+                        .map(|(x, y)| (x - neutral_x).abs().max((y - neutral_y).abs()))
-+                        .collect();
-+                    let neutral_jitter_m = percentile(&mut jitter, 0.95);
-+
-+                    let count = samples_x.len();
-+                    *state = CalibrationPhase::Sweep {
-+                        started: Instant::now(),
-+                        neutral_x,
-+                        neutral_y,
-+                        neutral_jitter_m,
-+                        dx_samples: Vec::with_capacity(1024),
-+                        dy_samples: Vec::with_capacity(1024),
-+                    };
-+
-+                    info!(
-+                        "Hand calibration [2/2]: Neutral captured ({count} samples). Keep your fist closed and slide your thumb LEFT, RIGHT, FORWARD, and BACKWARD (5.5s)..."
-+                    );
-+                    crate::hand_debug::log_discrete(json!({
-+                        "cp": "2_calibration",
-+                        "ev": "calibration_phase_2",
-+                        "neutral_samples": count,
-+                        "neutral_x_cm": neutral_x * 100.0,
-+                        "neutral_y_cm": neutral_y * 100.0,
-+                        "neutral_jitter_cm": neutral_jitter_m * 100.0,
-+                    }));
-+                }
-+                None
-+            }
-+            CalibrationPhase::Sweep {
-+                started,
-+                neutral_x,
-+                neutral_y,
-+                neutral_jitter_m,
-+                dx_samples,
-+                dy_samples,
-+            } => {
-+                if index_curl >= 0.65 && grip_curl >= 0.4 {
-+                    dx_samples.push((norm_x_m - *neutral_x).abs());
-+                    dy_samples.push((raw_y_m - *neutral_y).abs());
-+                }
-+
-+                if started.elapsed() >= SWEEP_DURATION {
-+                    let range_x_cm = if dx_samples.len() >= MIN_SAMPLES {
-+                        (percentile(dx_samples, 0.90) * 100.0).clamp(0.8, 4.0)
-+                    } else {
-+                        2.0
-+                    };
-+                    let range_y_cm = if dy_samples.len() >= MIN_SAMPLES {
-+                        (percentile(dy_samples, 0.90) * 100.0).clamp(0.6, 4.0)
-+                    } else {
-+                        1.4
-+                    };
-+
-+                    let offset_h_cm = (-*neutral_x * 100.0).clamp(-5.0, 5.0);
-+                    let offset_v_cm = (-*neutral_y * 100.0).clamp(-5.0, 5.0);
-+                    let min_range = range_x_cm.min(range_y_cm).max(0.6);
-+                    let deadzone_pct =
-+                        ((*neutral_jitter_m * 100.0 / min_range) * 100.0 + 8.0).clamp(15.0, 30.0);
-+
-+                    let result = (
-+                        round2(offset_h_cm),
-+                        round2(offset_v_cm),
-+                        round2(range_x_cm),
-+                        round2(range_y_cm),
-+                        round1(deadzone_pct),
-+                    );
-+                    *state = CalibrationPhase::Idle;
-+                    Some(result)
-+                } else {
-+                    None
-+                }
-+            }
-+        }
++pub fn record_sample(sample: HandFrameSample) {
++    let sample_hand = if sample.device_id == *HAND_LEFT_ID {
++        HandSide::Left
++    } else {
++        HandSide::Right
 +    };
 +
-+    if let Some((offset_h, offset_v, range_x, range_y, deadzone)) = finished_values {
-+        let base = "session_settings.headset.controllers.content.hand_tracking_interaction.content";
-+        let values = vec![
-+            PathValuePair {
-+                path: parse_path(&format!("{base}.joystick_offset_horizontal")).unwrap(),
-+                value: json!(offset_h),
-+            },
-+            PathValuePair {
-+                path: parse_path(&format!("{base}.joystick_offset_vertical")).unwrap(),
-+                value: json!(offset_v),
-+            },
-+            PathValuePair {
-+                path: parse_path(&format!("{base}.joystick_range")).unwrap(),
-+                value: json!(range_x),
-+            },
-+            PathValuePair {
-+                path: parse_path(&format!("{base}.joystick_range_vertical")).unwrap(),
-+                value: json!(range_y),
-+            },
-+            PathValuePair {
-+                path: parse_path(&format!("{base}.joystick_deadzone")).unwrap(),
-+                value: json!(deadzone),
-+            },
-+        ];
++    let mut state = STATE.lock().unwrap();
++    let CalibrationState::Recording {
++        hand,
++        action,
++        samples_a,
++        samples_b,
++    } = &mut *state
++    else {
++        return;
++    };
 +
-+        if let Err(e) = crate::SESSION_MANAGER.write().set_session_values(values) {
-+            warn!("Hand calibration computed values but failed to save to session: {e}");
-+        } else {
-+            info!(
-+                "Hand calibration complete! Saved: offset=({offset_h:+.2}cm, {offset_v:+.2}cm), range=(X: {range_x:.2}cm, Y: {range_y:.2}cm), deadzone={deadzone:.1}%"
-+            );
-+            crate::hand_debug::log_discrete(json!({
-+                "cp": "2_calibration",
-+                "ev": "calibration_complete",
-+                "joystick_offset_horizontal": offset_h,
-+                "joystick_offset_vertical": offset_v,
-+                "joystick_range": range_x,
-+                "joystick_range_vertical": range_y,
-+                "joystick_deadzone": deadzone,
-+            }));
++    if sample_hand != *hand {
++        return;
++    }
++
++    match action {
++        CalibrationAction::NeutralFist => {
++            if sample.index_curl >= 0.65 && sample.grip_curl >= 0.45 {
++                samples_a.push(sample.norm_x_m);
++                samples_b.push(sample.raw_y_m);
++            }
++        }
++        CalibrationAction::ThumbForward => {
++            if sample.index_curl >= 0.6 && sample.grip_curl >= 0.4 {
++                samples_a.push(sample.centered_y_m);
++            }
++        }
++        CalibrationAction::ThumbBackward => {
++            if sample.index_curl >= 0.6 && sample.grip_curl >= 0.4 {
++                samples_a.push(-sample.centered_y_m);
++            }
++        }
++        CalibrationAction::ThumbLeft => {
++            if sample.index_curl >= 0.6 && sample.grip_curl >= 0.4 {
++                samples_a.push(-sample.centered_x_m);
++            }
++        }
++        CalibrationAction::ThumbRight => {
++            if sample.index_curl >= 0.6 && sample.grip_curl >= 0.4 {
++                samples_a.push(sample.centered_x_m);
++            }
++        }
++        CalibrationAction::OpenHand => {
++            let min_pinch = sample
++                .pinch_surface_m
++                .iter()
++                .copied()
++                .fold(f32::INFINITY, f32::min);
++            let min_curl = sample
++                .curl_surface_m
++                .iter()
++                .copied()
++                .fold(f32::INFINITY, f32::min);
++            samples_a.push(min_pinch);
++            samples_b.push(min_curl);
++        }
++        CalibrationAction::IndexPinch => samples_a.push(sample.pinch_surface_m[0]),
++        CalibrationAction::MiddlePinch => samples_a.push(sample.pinch_surface_m[1]),
++        CalibrationAction::RingPinch => samples_a.push(sample.pinch_surface_m[2]),
++        CalibrationAction::LittlePinch => samples_a.push(sample.pinch_surface_m[3]),
++        CalibrationAction::GripCurl => {
++            let avg_curl_m = sample.curl_surface_m.iter().sum::<f32>() / 3.0;
++            samples_a.push(avg_curl_m);
 +        }
 +    }
++}
++
++fn apply_calibration(
++    hand: HandSide,
++    action: CalibrationAction,
++    samples_a: &mut [f32],
++    samples_b: &mut [f32],
++) -> bool {
++    if samples_a.len() < MIN_SAMPLES {
++        warn!(
++            "Calibration failed [{} - {}]: only {} valid samples captured. Hold the pose steadier during the beep window.",
++            hand.as_str(),
++            action.label(),
++            samples_a.len()
++        );
++        crate::hand_debug::log_discrete(json!({
++            "cp": "2_calibration",
++            "ev": "calibration_failed",
++            "hand": hand.as_str(),
++            "action": action.label(),
++            "samples": samples_a.len(),
++        }));
++        return false;
++    }
++
++    let prefix = hand.config_prefix();
++    let content = format!("{prefix}.content");
++    let mut pairs = vec![PathValuePair {
++        path: parse_path(&format!("{prefix}.enabled")).unwrap(),
++        value: json!(true),
++    }];
++
++    match action {
++        CalibrationAction::NeutralFist => {
++            let neutral_x = percentile(samples_a, 0.5);
++            let neutral_y = percentile(samples_b, 0.5);
++            let mut jitter: Vec<f32> = samples_a
++                .iter()
++                .zip(samples_b.iter())
++                .map(|(x, y)| (x - neutral_x).abs().max((y - neutral_y).abs()))
++                .collect();
++            let jitter_cm = percentile(&mut jitter, 0.95) * 100.0;
++            let offset_h = round2((-neutral_x * 100.0).clamp(-5.0, 5.0));
++            let offset_v = round2((-neutral_y * 100.0).clamp(-5.0, 5.0));
++            let deadzone = round1((jitter_cm / 1.5 * 100.0 + 6.0).clamp(12.0, 35.0));
++
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.joystick_offset_horizontal")).unwrap(),
++                value: json!(offset_h),
++            });
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.joystick_offset_vertical")).unwrap(),
++                value: json!(offset_v),
++            });
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.joystick_deadzone")).unwrap(),
++                value: json!(deadzone),
++            });
++            info!(
++                "Calibrated [{} Neutral Fist]: offset=({offset_h:+.2}cm, {offset_v:+.2}cm), deadzone={deadzone:.1}% ({} samples)",
++                hand.as_str(),
++                samples_a.len()
++            );
++        }
++        CalibrationAction::ThumbForward
++        | CalibrationAction::ThumbBackward
++        | CalibrationAction::ThumbLeft
++        | CalibrationAction::ThumbRight => {
++            let range_cm = round2((percentile(samples_a, 0.90) * 100.0).clamp(0.4, 5.0));
++            let field = match action {
++                CalibrationAction::ThumbForward => "joystick_range_forward",
++                CalibrationAction::ThumbBackward => "joystick_range_backward",
++                CalibrationAction::ThumbLeft => "joystick_range_left",
++                CalibrationAction::ThumbRight => "joystick_range_right",
++                _ => unreachable!(),
++            };
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.{field}")).unwrap(),
++                value: json!(range_cm),
++            });
++            info!(
++                "Calibrated [{} {}]: {field}={range_cm:.2}cm ({} samples)",
++                hand.as_str(),
++                action.label(),
++                samples_a.len()
++            );
++        }
++        CalibrationAction::OpenHand => {
++            let open_pinch_cm = (percentile(samples_a, 0.10) * 100.0 * 0.65).clamp(0.25, 3.5);
++            let open_curl_cm = (percentile(samples_b, 0.10) * 100.0 * 0.75).clamp(1.5, 9.0);
++            let pinch_trig = round2(open_pinch_cm);
++            let curl_trig = round2(open_curl_cm);
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.pinch_trigger_distance")).unwrap(),
++                value: json!(pinch_trig),
++            });
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.curl_trigger_distance")).unwrap(),
++                value: json!(curl_trig),
++            });
++            info!(
++                "Calibrated [{} Open Hand]: pinch_trigger_distance={pinch_trig:.2}cm, curl_trigger_distance={curl_trig:.2}cm",
++                hand.as_str()
++            );
++        }
++        CalibrationAction::IndexPinch
++        | CalibrationAction::MiddlePinch
++        | CalibrationAction::RingPinch
++        | CalibrationAction::LittlePinch => {
++            let pinch_cm = round2((percentile(samples_a, 0.75) * 100.0 + 0.15).clamp(0.0, 1.8));
++            let trigger_cm = round2((pinch_cm + 0.5).clamp(0.25, 3.5));
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.pinch_touch_distance")).unwrap(),
++                value: json!(pinch_cm),
++            });
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.pinch_trigger_distance")).unwrap(),
++                value: json!(trigger_cm),
++            });
++            info!(
++                "Calibrated [{} {}]: pinch_touch_distance={pinch_cm:.2}cm, pinch_trigger_distance={trigger_cm:.2}cm",
++                hand.as_str(),
++                action.label()
++            );
++        }
++        CalibrationAction::GripCurl => {
++            let curl_cm = round2((percentile(samples_a, 0.75) * 100.0 + 0.25).clamp(0.2, 4.5));
++            let trigger_cm = round2((curl_cm + 1.0).clamp(1.0, 9.0));
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.curl_touch_distance")).unwrap(),
++                value: json!(curl_cm),
++            });
++            pairs.push(PathValuePair {
++                path: parse_path(&format!("{content}.curl_trigger_distance")).unwrap(),
++                value: json!(trigger_cm),
++            });
++            info!(
++                "Calibrated [{} Fist / Grip Curl]: curl_touch_distance={curl_cm:.2}cm, curl_trigger_distance={trigger_cm:.2}cm",
++                hand.as_str()
++            );
++        }
++    }
++
++    if let Err(e) = crate::SESSION_MANAGER.write().set_session_values(pairs) {
++        warn!("Failed to save calibration to session: {e}");
++        return false;
++    }
++
++    crate::hand_debug::log_discrete(json!({
++        "cp": "2_calibration",
++        "ev": "calibration_complete",
++        "hand": hand.as_str(),
++        "action": action.label(),
++        "samples": samples_a.len(),
++    }));
++    true
 +}
 diff --git a/alvr/server_core/src/hand_debug.rs b/alvr/server_core/src/hand_debug.rs
 new file mode 100644
@@ -649,7 +942,7 @@ index 00000000..334602ca
 +}
 \ No newline at end of file
 diff --git a/alvr/server_core/src/hand_gestures.rs b/alvr/server_core/src/hand_gestures.rs
-index de858b02..772d5309 100644
+index de858b02..04c3b1e0 100644
 --- a/alvr/server_core/src/hand_gestures.rs
 +++ b/alvr/server_core/src/hand_gestures.rs
 @@ -1,10 +1,11 @@
@@ -681,21 +974,68 @@ index de858b02..772d5309 100644
          }
      }
  
-@@ -286,7 +289,9 @@ impl HandGestureManager {
+@@ -117,11 +120,17 @@ impl HandGestureManager {
+         let little_rad: f32 = 0.005; // average pinky finger is ~15mm in diameter
+         let palm_depth: f32 = 0.005; // average palm bones are ~10mm from the skin
+ 
++        let side_cal = if device_id == *HAND_LEFT_ID {
++            config.left_hand_calibration.as_option()
++        } else {
++            config.right_hand_calibration.as_option()
++        };
++
+         // we add the radius of the finger and thumb because we're measuring the distance between the surface of them, not their centers
+-        let pinch_min = config.pinch_touch_distance * 0.01;
+-        let pinch_max = config.pinch_trigger_distance * 0.01;
+-        let curl_min = config.curl_touch_distance * 0.01;
+-        let curl_max = config.curl_trigger_distance * 0.01;
++        let pinch_min = side_cal.map_or(config.pinch_touch_distance, |c| c.pinch_touch_distance) * 0.01;
++        let pinch_max = side_cal.map_or(config.pinch_trigger_distance, |c| c.pinch_trigger_distance) * 0.01;
++        let curl_min = side_cal.map_or(config.curl_touch_distance, |c| c.curl_touch_distance) * 0.01;
++        let curl_max = side_cal.map_or(config.curl_trigger_distance, |c| c.curl_trigger_distance) * 0.01;
+ 
+         let palm: Pose = gj[0];
+         let thumb_tip: Pose = gj[5];
+@@ -286,7 +295,23 @@ impl HandGestureManager {
          });
  
          // Joystick
 -        let joystick_range = config.joystick_range * 0.01;
-+        let joystick_range_x = config.joystick_range.max(0.2) * 0.01;
-+        let joystick_range_y = config.joystick_range_vertical.max(0.2) * 0.01;
-+        let joystick_contact_range = joystick_range_x.max(joystick_range_y).max(0.02);
++        let joystick_range_left =
++            side_cal.map_or(config.joystick_range, |c| c.joystick_range_left).max(0.2) * 0.01;
++        let joystick_range_right =
++            side_cal.map_or(config.joystick_range, |c| c.joystick_range_right).max(0.2) * 0.01;
++        let joystick_range_forward = side_cal
++            .map_or(config.joystick_range_vertical, |c| c.joystick_range_forward)
++            .max(0.2)
++            * 0.01;
++        let joystick_range_backward = side_cal
++            .map_or(config.joystick_range_vertical, |c| c.joystick_range_backward)
++            .max(0.2)
++            * 0.01;
++        let joystick_contact_range = joystick_range_left
++            .max(joystick_range_right)
++            .max(joystick_range_forward)
++            .max(joystick_range_backward)
++            .max(0.02);
          let joystick_center = lerp_pose(index_intermediate, index_distal, 0.5);
  
          let joystick_up = joystick_center
-@@ -311,10 +316,27 @@ impl HandGestureManager {
+@@ -311,23 +336,77 @@ impl HandGestureManager {
          } else {
              -1.0
          };
++        let offset_h_m = side_cal
++            .map_or(config.joystick_offset_horizontal, |c| {
++                c.joystick_offset_horizontal
++            })
++            * 0.01
++            * joystick_offset_horizontal_direction;
++        let offset_v_m = side_cal
++            .map_or(config.joystick_offset_vertical, |c| {
++                c.joystick_offset_vertical
++            })
++            * 0.01;
 +
 +        if crate::hand_calibration::is_active() {
 +            let raw_x_m = (thumb_tip.position - joystick_center.position)
@@ -704,24 +1044,50 @@ index de858b02..772d5309 100644
 +            let raw_y_m = (thumb_tip.position - joystick_center.position)
 +                .dot(joystick_vertical_vec)
 +                / joystick_vertical_vec.length();
-+            crate::hand_calibration::record_sample(
++            let norm_x_m = raw_x_m * joystick_offset_horizontal_direction;
++            let centered_x_m = raw_x_m + offset_h_m;
++            let centered_y_m = raw_y_m + offset_v_m;
++
++            let middle_anchor = lerp_pose(middle_metacarpal, middle_proximal, 0.5);
++            let ring_anchor = lerp_pose(ring_metacarpal, ring_proximal, 0.5);
++            let little_anchor = lerp_pose(little_metacarpal, little_proximal, 0.5);
++
++            crate::hand_calibration::record_sample(crate::hand_calibration::HandFrameSample {
++                device_id,
 +                index_curl,
 +                grip_curl,
-+                raw_x_m * joystick_offset_horizontal_direction,
++                norm_x_m,
 +                raw_y_m,
-+            );
++                centered_x_m,
++                centered_y_m,
++                pinch_surface_m: [
++                    thumb_tip.position.distance(index_tip.position) - thumb_rad - index_rad,
++                    thumb_tip.position.distance(middle_tip.position) - thumb_rad - middle_rad,
++                    thumb_tip.position.distance(ring_tip.position) - thumb_rad - ring_rad,
++                    thumb_tip.position.distance(little_tip.position) - thumb_rad - little_rad,
++                ],
++                curl_surface_m: [
++                    middle_anchor.position.distance(middle_tip.position) - palm_depth - middle_rad,
++                    ring_anchor.position.distance(ring_tip.position) - palm_depth - ring_rad,
++                    little_anchor.position.distance(little_tip.position) - palm_depth - little_rad,
++                ],
++            });
 +        }
 +
          let joystick_pos = self.get_joystick_values(
              joystick_center,
              thumb_tip,
 -            joystick_range,
-+            joystick_range_x,
-+            joystick_range_y,
++            joystick_range_left,
++            joystick_range_right,
++            joystick_range_forward,
++            joystick_range_backward,
              joystick_horizontal_vec,
              joystick_vertical_vec,
-             config.joystick_offset_horizontal * 0.01 * joystick_offset_horizontal_direction,
-@@ -322,10 +344,11 @@ impl HandGestureManager {
+-            config.joystick_offset_horizontal * 0.01 * joystick_offset_horizontal_direction,
+-            config.joystick_offset_vertical * 0.01,
++            offset_h_m,
++            offset_v_m,
          );
          let joystick_contact = index_curl >= 0.75
              && grip_curl > 0.5
@@ -733,9 +1099,13 @@ index de858b02..772d5309 100644
 -                <= joystick_range * 2.0;
 +                <= joystick_contact_range * 2.0;
  
-         let joystick_deadzone: f32 = config.joystick_deadzone * 0.01;
+-        let joystick_deadzone: f32 = config.joystick_deadzone * 0.01;
++        let joystick_deadzone: f32 =
++            side_cal.map_or(config.joystick_deadzone, |c| c.joystick_deadzone) * 0.01;
  
-@@ -359,6 +382,83 @@ impl HandGestureManager {
+         gestures.push(HandGesture {
+             id: HandGestureId::ThumbCurl,
+@@ -359,6 +438,83 @@ impl HandGestureManager {
              },
          });
  
@@ -819,28 +1189,42 @@ index de858b02..772d5309 100644
          gestures
      }
  
-@@ -481,7 +581,8 @@ impl HandGestureManager {
+@@ -481,7 +637,10 @@ impl HandGestureManager {
          &self,
          center: Pose,
          anchor: Pose,
 -        joy_radius: f32,
-+        joy_radius_x: f32,
-+        joy_radius_y: f32,
++        joy_radius_left: f32,
++        joy_radius_right: f32,
++        joy_radius_forward: f32,
++        joy_radius_backward: f32,
          hori_vec: Vec3,
          vert_vec: Vec3,
          offset_hori: f32,
-@@ -492,8 +593,8 @@ impl HandGestureManager {
+@@ -491,9 +650,20 @@ impl HandGestureManager {
+ 
          let y = (anchor.position - center.position).dot(vert_vec) / vert_vec.length() + offset_vert;
  
++        let rx = if x >= 0.0 {
++            joy_radius_right
++        } else {
++            joy_radius_left
++        };
++        let ry = if y >= 0.0 {
++            joy_radius_forward
++        } else {
++            joy_radius_backward
++        };
++
          Vec2 {
 -            x: (x / joy_radius).clamp(-1.0, 1.0),
 -            y: (y / joy_radius).clamp(-1.0, 1.0),
-+            x: (x / joy_radius_x).clamp(-1.0, 1.0),
-+            y: (y / joy_radius_y).clamp(-1.0, 1.0),
++            x: (x / rx).clamp(-1.0, 1.0),
++            y: (y / ry).clamp(-1.0, 1.0),
          }
      }
  }
-@@ -569,29 +670,80 @@ pub fn trigger_hand_gesture_actions(
+@@ -569,29 +739,80 @@ pub fn trigger_hand_gesture_actions(
  ) -> Vec<ButtonEntry> {
      let mut button_entries = vec![];
  
@@ -1155,7 +1539,7 @@ index 62a324f5..451f621f 100644
  
          ctx.events_sender
 diff --git a/alvr/server_core/src/web_server.rs b/alvr/server_core/src/web_server.rs
-index 93aa76be..6c3b2ffb 100644
+index 93aa76be..0dc0d70d 100644
 --- a/alvr/server_core/src/web_server.rs
 +++ b/alvr/server_core/src/web_server.rs
 @@ -98,6 +98,12 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
@@ -1175,8 +1559,8 @@ index 93aa76be..6c3b2ffb 100644
      *ctx.video_recording_file.lock() = None;
  }
  
-+async fn start_hand_calibration() {
-+    crate::hand_calibration::start();
++async fn start_hand_calibration(Json((hand, action)): Json<(String, String)>) {
++    crate::hand_calibration::start(&hand, &action);
 +}
 +
 +async fn cancel_hand_calibration() {
@@ -1284,10 +1668,65 @@ index dfec4482..e887d9cd 100644
      if let Some(handle) = EVENT_LOOP_HANDLE.lock().take() {
          handle.join().ok();
 diff --git a/alvr/session/src/settings.rs b/alvr/session/src/settings.rs
-index 092ac25f..c0817981 100644
+index 092ac25f..60bbcf16 100644
 --- a/alvr/session/src/settings.rs
 +++ b/alvr/session/src/settings.rs
-@@ -1118,11 +1118,18 @@ pub struct HandTrackingInteractionConfig {
+@@ -1071,6 +1071,54 @@ pub struct AutomaticButtonMappingConfig {
+     pub force_threshold: f32,
+ }
+ 
++#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
++#[schema(collapsible)]
++pub struct HandSideCalibrationConfig {
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = 0.0, max = 2.0, step = 0.01)), suffix = "cm")]
++    pub pinch_touch_distance: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = 0.0, max = 4.0, step = 0.025)), suffix = "cm")]
++    pub pinch_trigger_distance: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = 0.0, max = 5.0)), suffix = "cm")]
++    pub curl_touch_distance: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = 0.0, max = 10.0)), suffix = "cm")]
++    pub curl_trigger_distance: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = 0.0, max = 100.0)), suffix = "%")]
++    pub joystick_deadzone: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = -5.0, max = 5.0)), suffix = "cm")]
++    pub joystick_offset_horizontal: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = -5.0, max = 5.0)), suffix = "cm")]
++    pub joystick_offset_vertical: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = 0.2, max = 5.0)), suffix = "cm")]
++    pub joystick_range_left: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = 0.2, max = 5.0)), suffix = "cm")]
++    pub joystick_range_right: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = 0.2, max = 5.0)), suffix = "cm")]
++    pub joystick_range_forward: f32,
++
++    #[schema(flag = "real-time")]
++    #[schema(gui(slider(min = 0.2, max = 5.0)), suffix = "cm")]
++    pub joystick_range_backward: f32,
++}
++
+ #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+ pub struct HandTrackingInteractionConfig {
+     #[schema(flag = "real-time")]
+@@ -1118,11 +1166,18 @@ pub struct HandTrackingInteractionConfig {
  
      #[schema(flag = "real-time")]
      #[schema(strings(
@@ -1308,7 +1747,26 @@ index 092ac25f..c0817981 100644
      #[schema(flag = "real-time")]
      #[schema(strings(
          help = "How long the gesture must be continuously held before it is activated."
-@@ -2141,6 +2148,7 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -1143,6 +1198,18 @@ pub struct HandTrackingInteractionConfig {
+     ))]
+     #[schema(gui(slider(min = 0, max = 1000)), suffix = "ms")]
+     pub repeat_delay: u32,
++
++    #[schema(flag = "real-time")]
++    #[schema(strings(
++        help = "Per-hand calibrated overrides for the left hand (populated automatically by Left Hand calibration buttons)."
++    ))]
++    pub left_hand_calibration: Switch<HandSideCalibrationConfig>,
++
++    #[schema(flag = "real-time")]
++    #[schema(strings(
++        help = "Per-hand calibrated overrides for the right hand (populated automatically by Right Hand calibration buttons)."
++    ))]
++    pub right_hand_calibration: Switch<HandSideCalibrationConfig>,
+ }
+ 
+ #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+@@ -2141,9 +2208,44 @@ pub fn session_settings_default() -> SettingsDefault {
                              joystick_offset_horizontal: 0.0,
                              joystick_offset_vertical: 0.0,
                              joystick_range: 1.0,
@@ -1316,3 +1774,40 @@ index 092ac25f..c0817981 100644
                              repeat_delay: 100,
                              activation_delay: 50,
                              deactivation_delay: 100,
++                            left_hand_calibration: SwitchDefault {
++                                enabled: false,
++                                content: HandSideCalibrationConfigDefault {
++                                    gui_collapsed: true,
++                                    pinch_touch_distance: 0.0,
++                                    pinch_trigger_distance: 0.25,
++                                    curl_touch_distance: 2.0,
++                                    curl_trigger_distance: 2.5,
++                                    joystick_deadzone: 20.0,
++                                    joystick_offset_horizontal: 0.0,
++                                    joystick_offset_vertical: 0.0,
++                                    joystick_range_left: 2.0,
++                                    joystick_range_right: 2.0,
++                                    joystick_range_forward: 1.5,
++                                    joystick_range_backward: 1.5,
++                                },
++                            },
++                            right_hand_calibration: SwitchDefault {
++                                enabled: false,
++                                content: HandSideCalibrationConfigDefault {
++                                    gui_collapsed: true,
++                                    pinch_touch_distance: 0.0,
++                                    pinch_trigger_distance: 0.25,
++                                    curl_touch_distance: 2.0,
++                                    curl_trigger_distance: 2.5,
++                                    joystick_deadzone: 20.0,
++                                    joystick_offset_horizontal: 0.0,
++                                    joystick_offset_vertical: 0.0,
++                                    joystick_range_left: 2.0,
++                                    joystick_range_right: 2.0,
++                                    joystick_range_forward: 1.5,
++                                    joystick_range_backward: 1.5,
++                                },
++                            },
+                         },
+                     },
+                     steamvr_pipeline_frames: 2.1,
