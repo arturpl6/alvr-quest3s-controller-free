@@ -1,0 +1,861 @@
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index d5d3823b..943fd1b3 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -2,6 +2,7 @@ use crate::{
+     ConnectionContext, FILESYSTEM_LAYOUT, SESSION_MANAGER, ServerCoreEvent,
+     ServerNegotiatedStreamingConfig,
+     bitrate::BitrateManager,
++    hand_debug,
+     input_mapping::ButtonMappingManager,
+     sockets::WelcomeSocket,
+     statistics::StatisticsManager,
+@@ -33,6 +34,7 @@ use alvr_sockets::{
+     CLIENT_PORT, HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, SocketConnection,
+     SocketConnectionConfig, WIRED_CLIENT_HOSTNAME,
+ };
++use serde_json::json;
+ use std::{
+     collections::{HashMap, hash_map::DefaultHasher},
+     hash::{Hash, Hasher},
+@@ -1351,6 +1353,16 @@ fn connection_pipeline(
+                             }
+                         }
+ 
++                        for entry in &entries {
++                            hand_debug::log_button_entry(
++                                "client_raw",
++                                "1_ingress",
++                                "client_button_raw",
++                                "quest_control_packet",
++                                entry,
++                            );
++                        }
++
+                         if let Some(manager) = &mut controller_button_mapping_manager {
+                             let button_entries = entries
+                                 .iter()
+@@ -1362,9 +1374,33 @@ fn connection_pipeline(
+                                     .send(ServerCoreEvent::Buttons(button_entries))
+                                     .ok();
+                             }
++                        } else {
++                            hand_debug::log_continuous("client_buttons_dropped", json!({
++                                "cp": "1_ingress",
++                                "ev": "client_buttons_dropped",
++                                "reason": "no_button_mapping_manager",
++                                "count": entries.len(),
++                            }));
+                         };
+                     }
+-                    ClientControlPacket::ActiveInteractionProfile { input_ids, .. } => {
++                    ClientControlPacket::ActiveInteractionProfile {
++                        device_id,
++                        profile_id,
++                        input_ids,
++                        ..
++                    } => {
++                        hand_debug::log_discrete(json!({
++                            "cp": "1_ingress",
++                            "ev": "active_interaction_profile",
++                            "device_id": format!("{device_id:#018x}"),
++                            "profile_id": format!("{profile_id:#018x}"),
++                            "input_count": input_ids.len(),
++                            "inputs": input_ids
++                                .iter()
++                                .map(|id| hand_debug::button_path(*id))
++                                .collect::<Vec<_>>(),
++                        }));
++
+                         controller_button_mapping_manager = if let Switch::Enabled(config) =
+                             &SESSION_MANAGER.read().settings().headset.controllers
+                         {
+diff --git a/alvr/server_core/src/hand_debug.rs b/alvr/server_core/src/hand_debug.rs
+new file mode 100644
+index 00000000..334602ca
+--- /dev/null
++++ b/alvr/server_core/src/hand_debug.rs
+@@ -0,0 +1,255 @@
++use alvr_common::{
++    BUTTON_INFO, DEVICE_ID_TO_PATH, HAND_LEFT_ID, HAND_RIGHT_ID,
++    parking_lot::Mutex,
++};
++use alvr_packets::{ButtonEntry, ButtonValue};
++use serde_json::{Value, json};
++use std::{
++    collections::{HashMap, HashSet},
++    fs::File,
++    io::{BufWriter, Write},
++    net::UdpSocket,
++    sync::atomic::{AtomicBool, AtomicU64, Ordering},
++    sync::{
++        LazyLock,
++        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
++    },
++    thread::{self, JoinHandle},
++    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
++};
++
++const CHANNEL_CAPACITY: usize = 2048;
++const CONTINUOUS_INTERVAL: Duration = Duration::from_millis(200);
++const UDP_TARGET: &str = "127.0.0.1:9999";
++
++static SEQ: AtomicU64 = AtomicU64::new(0);
++static DROPPED: AtomicU64 = AtomicU64::new(0);
++static SHUTDOWN: AtomicBool = AtomicBool::new(false);
++
++struct HandDebug {
++    tx: SyncSender<String>,
++    last_continuous: Mutex<HashMap<String, Instant>>,
++    logged_once: Mutex<HashSet<String>>,
++}
++
++static HAND_DEBUG: LazyLock<HandDebug> = LazyLock::new(init);
++static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
++
++fn init() -> HandDebug {
++    let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
++
++    let path = std::env::var("ALVR_HAND_DEBUG_LOG")
++        .unwrap_or_else(|_| "./alvr_hand_debug.jsonl".to_string());
++    let udp_enabled = std::env::var("ALVR_HAND_DEBUG_UDP")
++        .map(|value| {
++            !matches!(
++                value.trim().to_ascii_lowercase().as_str(),
++                "0" | "false" | "off" | "no"
++            )
++        })
++        .unwrap_or(true);
++
++    *WORKER.lock() = thread::Builder::new()
++        .name("alvr-hand-debug".to_owned())
++        .spawn(move || worker(rx, path, udp_enabled))
++        .ok();
++
++    HandDebug {
++        tx,
++        last_continuous: Mutex::new(HashMap::new()),
++        logged_once: Mutex::new(HashSet::new()),
++    }
++}
++
++fn now_micros() -> u128 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_micros()
++}
++
++fn stamp(mut value: Value) -> String {
++    if let Some(object) = value.as_object_mut() {
++        object.insert("t_us".to_owned(), json!(now_micros()));
++        object.insert("seq".to_owned(), json!(SEQ.fetch_add(1, Ordering::Relaxed)));
++    }
++
++    serde_json::to_string(&value)
++        .unwrap_or_else(|_| "{\"cp\":\"debug\",\"ev\":\"serialization_error\"}".to_owned())
++}
++
++fn worker(rx: mpsc::Receiver<String>, path: String, udp_enabled: bool) {
++    let mut file = match File::options().create(true).append(true).open(&path) {
++        Ok(file) => Some(BufWriter::new(file)),
++        Err(e) => {
++            alvr_common::error!("hand_debug: cannot open {path}: {e}");
++            None
++        }
++    };
++
++    let udp = if udp_enabled {
++        UdpSocket::bind("127.0.0.1:0").ok().and_then(|socket| {
++            socket.set_nonblocking(true).ok()?;
++            Some(socket)
++        })
++    } else {
++        None
++    };
++
++    let mut last_drop_report = Instant::now();
++
++    while !SHUTDOWN.load(Ordering::Relaxed) {
++        let mut received = false;
++
++        match rx.recv_timeout(Duration::from_millis(250)) {
++            Ok(line) => {
++                received = true;
++                if let Some(file) = &mut file {
++                    let _ = writeln!(file, "{line}");
++                    let _ = file.flush();
++                }
++                if let Some(udp) = &udp {
++                    let _ = udp.send_to(line.as_bytes(), UDP_TARGET);
++                }
++            }
++            Err(RecvTimeoutError::Disconnected) => break,
++            Err(RecvTimeoutError::Timeout) => {}
++        }
++
++        let dropped = DROPPED.swap(0, Ordering::Relaxed);
++        if dropped > 0 && (received || last_drop_report.elapsed() >= Duration::from_secs(1)) {
++            last_drop_report = Instant::now();
++            let report = stamp(json!({
++                "cp": "debug",
++                "ev": "telemetry_dropped",
++                "count": dropped,
++            }));
++            if let Some(file) = &mut file {
++                let _ = writeln!(file, "{report}");
++                let _ = file.flush();
++            }
++            if let Some(udp) = &udp {
++                let _ = udp.send_to(report.as_bytes(), UDP_TARGET);
++            }
++        }
++    }
++
++    let dropped = DROPPED.swap(0, Ordering::Relaxed);
++    if dropped > 0 {
++        let report = stamp(json!({
++            "cp": "debug",
++            "ev": "telemetry_dropped",
++            "count": dropped,
++        }));
++        if let Some(file) = &mut file {
++            let _ = writeln!(file, "{report}");
++        }
++    }
++
++    if let Some(file) = &mut file {
++        let _ = file.flush();
++    }
++}
++
++fn send(line: String) {
++    match HAND_DEBUG.tx.try_send(line) {
++        Ok(()) => {}
++        Err(TrySendError::Full(_)) => {
++            DROPPED.fetch_add(1, Ordering::Relaxed);
++        }
++        Err(TrySendError::Disconnected(_)) => {}
++    }
++}
++
++pub fn log_discrete(value: Value) {
++    send(stamp(value));
++}
++
++pub fn should_log_continuous(key: &str) -> bool {
++    let last = HAND_DEBUG.last_continuous.lock();
++    let now = Instant::now();
++
++    !last
++        .get(key)
++        .is_some_and(|previous| now.duration_since(*previous) < CONTINUOUS_INTERVAL)
++}
++
++pub fn log_continuous(key: &str, value: Value) {
++    {
++        let mut last = HAND_DEBUG.last_continuous.lock();
++        let now = Instant::now();
++        if last
++            .get(key)
++            .is_some_and(|previous| now.duration_since(*previous) < CONTINUOUS_INTERVAL)
++        {
++            return;
++        }
++        last.insert(key.to_owned(), now);
++    }
++
++    send(stamp(value));
++}
++
++pub fn log_once(key: &str, value: Value) {
++    if !HAND_DEBUG.logged_once.lock().insert(key.to_owned()) {
++        return;
++    }
++
++    send(stamp(value));
++}
++
++pub fn shutdown() {
++    SHUTDOWN.store(true, Ordering::SeqCst);
++
++    if let Some(handle) = WORKER.lock().take() {
++        let _ = handle.join();
++    }
++}
++
++pub fn device_path(device_id: u64) -> String {
++    DEVICE_ID_TO_PATH
++        .get(&device_id)
++        .map_or_else(|| format!("0x{device_id:016x}"), |path| (*path).to_owned())
++}
++
++pub fn button_path(path_id: u64) -> String {
++    BUTTON_INFO
++        .get(&path_id)
++        .map_or_else(|| format!("0x{path_id:016x}"), |info| info.path.to_owned())
++}
++
++pub fn button_hand(path_id: u64) -> &'static str {
++    match BUTTON_INFO.get(&path_id).map(|info| info.device_id) {
++        Some(device_id) if device_id == *HAND_LEFT_ID => "left",
++        Some(device_id) if device_id == *HAND_RIGHT_ID => "right",
++        _ => "other",
++    }
++}
++
++pub fn log_button_entry(
++    throttle_prefix: &str,
++    cp: &str,
++    ev: &str,
++    source: &str,
++    entry: &ButtonEntry,
++) {
++    let mut value = json!({
++        "cp": cp,
++        "ev": ev,
++        "path": button_path(entry.path_id),
++        "path_id": format!("{:#018x}", entry.path_id),
++        "hand": button_hand(entry.path_id),
++        "source": source,
++    });
++
++    match entry.value {
++        ButtonValue::Binary(binary) => {
++            value["binary"] = json!(binary);
++            log_discrete(value);
++        }
++        ButtonValue::Scalar(scalar) => {
++            value["scalar"] = json!(scalar);
++            log_continuous(&format!("{throttle_prefix}_{}", entry.path_id), value);
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/alvr/server_core/src/hand_gestures.rs b/alvr/server_core/src/hand_gestures.rs
+index de858b02..6054ba21 100644
+--- a/alvr/server_core/src/hand_gestures.rs
++++ b/alvr/server_core/src/hand_gestures.rs
+@@ -1,10 +1,11 @@
+-use crate::input_mapping::ButtonMappingManager;
++use crate::{hand_debug, input_mapping::ButtonMappingManager};
+ use alvr_common::{
+     glam::{Vec2, Vec3},
+     *,
+ };
+ use alvr_packets::{ButtonEntry, ButtonValue};
+ use alvr_session::HandTrackingInteractionConfig;
++use serde_json::json;
+ use std::{
+     collections::{HashMap, HashSet},
+     hash::Hash,
+@@ -89,6 +90,7 @@ pub enum HandGestureId {
+ pub struct HandGestureManager {
+     gesture_data_left: HashMap<HandGestureId, GestureAction>,
+     gesture_data_right: HashMap<HandGestureId, GestureAction>,
++    debug_prev_states: HashMap<(u64, HandGestureId), (bool, bool, bool)>,
+ }
+ 
+ impl HandGestureManager {
+@@ -96,6 +98,7 @@ impl HandGestureManager {
+         Self {
+             gesture_data_left: HashMap::new(),
+             gesture_data_right: HashMap::new(),
++            debug_prev_states: HashMap::new(),
+         }
+     }
+ 
+@@ -359,6 +362,83 @@ impl HandGestureManager {
+             },
+         });
+ 
++        {
++            let hand = if device_id == *HAND_LEFT_ID {
++                "left"
++            } else {
++                "right"
++            };
++
++            let metrics_key = format!("gesture_metrics_{device_id}");
++            if hand_debug::should_log_continuous(&metrics_key) {
++                hand_debug::log_continuous(
++                    &metrics_key,
++                    json!({
++                        "cp": "2_gestures",
++                        "ev": "gesture_metrics",
++                        "hand": hand,
++                        "pinch_distances_m": {
++                            "thumb_index": thumb_tip.position.distance(index_tip.position),
++                            "thumb_middle": thumb_tip.position.distance(middle_tip.position),
++                            "thumb_ring": thumb_tip.position.distance(ring_tip.position),
++                            "thumb_little": thumb_tip.position.distance(little_tip.position),
++                        },
++                        "curls": {
++                            "thumb": thumb_curl,
++                            "index": index_curl,
++                            "middle": middle_curl,
++                            "ring": ring_curl,
++                            "little": little_curl,
++                            "grip": grip_curl,
++                        },
++                        "joystick": {
++                            "x": joystick_pos.x,
++                            "y": joystick_pos.y,
++                            "contact": joystick_contact,
++                        },
++                        "thresholds_cm": {
++                            "pinch_touch": config.pinch_touch_distance,
++                            "pinch_trigger": config.pinch_trigger_distance,
++                            "curl_touch": config.curl_touch_distance,
++                            "curl_trigger": config.curl_trigger_distance,
++                            "joystick_range": config.joystick_range,
++                            "joystick_deadzone": config.joystick_deadzone,
++                        },
++                        "gestures": gestures
++                            .iter()
++                            .map(|gesture| json!({
++                                "id": format!("{:?}", gesture.id),
++                                "active": gesture.active,
++                                "clicked": gesture.clicked,
++                                "touching": gesture.touching,
++                                "value": gesture.value,
++                            }))
++                            .collect::<Vec<_>>(),
++                    }),
++                );
++            }
++
++            for gesture in &gestures {
++                let state = (gesture.active, gesture.clicked, gesture.touching);
++                let previous = self
++                    .debug_prev_states
++                    .insert((device_id, gesture.id), state);
++
++                if previous != Some(state) {
++                    hand_debug::log_discrete(json!({
++                        "cp": "2_gestures",
++                        "ev": "gesture_transition",
++                        "hand": hand,
++                        "gesture": format!("{:?}", gesture.id),
++                        "active": state.0,
++                        "clicked": state.1,
++                        "touching": state.2,
++                        "value": gesture.value,
++                    }));
++                }
++            }
++        }
++
+         gestures
+     }
+ 
+@@ -569,29 +649,80 @@ pub fn trigger_hand_gesture_actions(
+ ) -> Vec<ButtonEntry> {
+     let mut button_entries = vec![];
+ 
++    if only_touch {
++        hand_debug::log_once(
++            &format!("only_touch_{device_id}"),
++            json!({
++                "cp": "2_gestures",
++                "ev": "config",
++                "hand": if device_id == *HAND_LEFT_ID { "left" } else { "right" },
++                "only_touch": true,
++                "effect": "click and hover binds suppressed",
++            }),
++        );
++    }
++
+     for gesture in gestures {
++        let gesture_name = format!("{:?}", gesture.id);
++
+         // Click bind
+         if !only_touch && let Some(click_bind) = get_click_bind_for_gesture(device_id, gesture.id) {
+-            button_entries.append(&mut button_mapping_manager.map_button(&ButtonEntry {
++            let mut mapped = button_mapping_manager.map_button(&ButtonEntry {
+                 path_id: click_bind,
+                 value: ButtonValue::Binary(gesture.active && gesture.clicked),
+-            }));
++            });
++
++            for entry in &mapped {
++                hand_debug::log_button_entry(
++                    "gesture_out",
++                    "2_gesture_out",
++                    "button_emitted",
++                    &gesture_name,
++                    entry,
++                );
++            }
++
++            button_entries.append(&mut mapped);
+         }
+ 
+         // Touch bind
+         if let Some(touch_bind) = get_touch_bind_for_gesture(device_id, gesture.id) {
+-            button_entries.append(&mut button_mapping_manager.map_button(&ButtonEntry {
++            let mut mapped = button_mapping_manager.map_button(&ButtonEntry {
+                 path_id: touch_bind,
+                 value: ButtonValue::Binary(gesture.active && gesture.touching),
+-            }));
++            });
++
++            for entry in &mapped {
++                hand_debug::log_button_entry(
++                    "gesture_out",
++                    "2_gesture_out",
++                    "button_emitted",
++                    &gesture_name,
++                    entry,
++                );
++            }
++
++            button_entries.append(&mut mapped);
+         }
+ 
+         // Hover bind
+         if !only_touch && let Some(hover_bind) = get_hover_bind_for_gesture(device_id, gesture.id) {
+-            button_entries.append(&mut button_mapping_manager.map_button(&ButtonEntry {
++            let mut mapped = button_mapping_manager.map_button(&ButtonEntry {
+                 path_id: hover_bind,
+                 value: ButtonValue::Scalar(if gesture.active { gesture.value } else { 0.0 }),
+-            }));
++            });
++
++            for entry in &mapped {
++                hand_debug::log_button_entry(
++                    "gesture_out",
++                    "2_gesture_out",
++                    "button_emitted",
++                    &gesture_name,
++                    entry,
++                );
++            }
++
++            button_entries.append(&mut mapped);
+         }
+     }
+ 
+diff --git a/alvr/server_core/src/input_mapping.rs b/alvr/server_core/src/input_mapping.rs
+index 56f15e26..272e95bf 100644
+--- a/alvr/server_core/src/input_mapping.rs
++++ b/alvr/server_core/src/input_mapping.rs
+@@ -1,9 +1,11 @@
++use crate::hand_debug;
+ use alvr_common::*;
+ use alvr_packets::{ButtonEntry, ButtonValue};
+ use alvr_session::{
+     AutomaticButtonMappingConfig, BinaryToScalarStates, ButtonBindingTarget, ButtonMappingType,
+     ControllersEmulationMode, HysteresisThreshold, Range,
+ };
++use serde_json::json;
+ use std::collections::{HashMap, HashSet};
+ 
+ pub fn registered_button_set(
+@@ -698,6 +700,18 @@ impl ButtonMappingManager {
+                     }
+                     _ => {
+                         error!("Failed to map button!");
++                        hand_debug::log_continuous(
++                            &format!(
++                                "map_mismatch_{}_{}",
++                                source_button.path_id, mapping.destination
++                            ),
++                            json!({
++                                "cp": "2_mapping",
++                                "ev": "mapping_type_mismatch",
++                                "path": hand_debug::button_path(source_button.path_id),
++                                "destination": hand_debug::button_path(mapping.destination),
++                            }),
++                        );
+                         continue;
+                     }
+                 };
+@@ -723,6 +737,21 @@ impl ButtonMappingManager {
+                 .get(&source_button.path_id)
+                 .map_or("Unknown", |info| info.path);
+             info!("Received button not mapped: {button_name}");
++
++            hand_debug::log_continuous(
++                &format!("unmapped_{}", source_button.path_id),
++                json!({
++                    "cp": "2_mapping",
++                    "ev": "unmapped_path",
++                    "path": button_name,
++                    "path_id": format!("{:#018x}", source_button.path_id),
++                    "hand": hand_debug::button_hand(source_button.path_id),
++                    "value": match source_button.value {
++                        ButtonValue::Binary(value) => json!({ "binary": value }),
++                        ButtonValue::Scalar(value) => json!({ "scalar": value }),
++                    },
++                }),
++            );
+         }
+ 
+         destination_buttons
+diff --git a/alvr/server_core/src/lib.rs b/alvr/server_core/src/lib.rs
+index 9927cab9..f5e422f9 100644
+--- a/alvr/server_core/src/lib.rs
++++ b/alvr/server_core/src/lib.rs
+@@ -1,6 +1,7 @@
+ mod bitrate;
+ mod c_api;
+ mod connection;
++pub mod hand_debug;
+ mod hand_gestures;
+ mod haptics;
+ mod input_mapping;
+diff --git a/alvr/server_core/src/tracking/mod.rs b/alvr/server_core/src/tracking/mod.rs
+index 62a324f5..451f621f 100644
+--- a/alvr/server_core/src/tracking/mod.rs
++++ b/alvr/server_core/src/tracking/mod.rs
+@@ -9,6 +9,7 @@ pub use vmc::*;
+ use crate::{
+     ConnectionContext, SESSION_MANAGER, ServerCoreEvent,
+     connection::STREAMING_RECV_TIMEOUT,
++    hand_debug,
+     hand_gestures::{self, HAND_GESTURE_BUTTON_SET, HandGestureManager},
+     input_mapping::ButtonMappingManager,
+ };
+@@ -24,6 +25,7 @@ use alvr_session::{
+     settings_schema::Switch,
+ };
+ use alvr_sockets::StreamReceiver;
++use serde_json::json;
+ use std::{
+     cmp::Ordering,
+     collections::{HashMap, VecDeque},
+@@ -322,6 +324,10 @@ pub fn tracking_loop(
+         .into_option()
+         .and_then(|config| VMCSink::new(config).ok());
+ 
++    let mut debug_prev_timestamp: Option<Duration> = None;
++    let mut debug_hand_present = [false; 2];
++    let mut debug_motion_ids: Vec<u64> = Vec::new();
++
+     while is_streaming() {
+         let data = match tracking_receiver.recv(STREAMING_RECV_TIMEOUT) {
+             Ok(tracking) => tracking,
+@@ -338,6 +344,72 @@ pub fn tracking_loop(
+             stats.report_tracking_received(timestamp);
+         }
+ 
++        {
++            let dt_ms = debug_prev_timestamp
++                .map(|previous| timestamp.saturating_sub(previous).as_secs_f64() * 1000.0);
++            debug_prev_timestamp = Some(timestamp);
++
++            let mut hand_present = [false; 2];
++            let mut hand_valid_joints = [0usize; 2];
++            for (index, skeleton) in tracking.hand_skeletons.iter().enumerate() {
++                if let Some(skeleton) = skeleton {
++                    hand_present[index] = true;
++                    hand_valid_joints[index] = skeleton
++                        .iter()
++                        .filter(|pose| pose.position.length_squared() > 1e-10)
++                        .count();
++                }
++            }
++
++            let motion_ids = tracking
++                .device_motions
++                .iter()
++                .map(|(device_id, _)| *device_id)
++                .collect::<Vec<_>>();
++
++            for index in 0..2 {
++                if hand_present[index] != debug_hand_present[index] {
++                    debug_hand_present[index] = hand_present[index];
++
++                    hand_debug::log_discrete(json!({
++                        "cp": "1_ingress",
++                        "ev": "hand_skeleton_presence",
++                        "hand": if index == 0 { "left" } else { "right" },
++                        "present": hand_present[index],
++                        "valid_joints": hand_valid_joints[index],
++                    }));
++                }
++            }
++
++            if motion_ids != debug_motion_ids {
++                debug_motion_ids = motion_ids.clone();
++
++                hand_debug::log_discrete(json!({
++                    "cp": "1_ingress",
++                    "ev": "device_motions_set",
++                    "device_ids": motion_ids
++                        .iter()
++                        .map(|device_id| hand_debug::device_path(*device_id))
++                        .collect::<Vec<_>>(),
++                }));
++            }
++
++            hand_debug::log_continuous("ingress", json!({
++                "cp": "1_ingress",
++                "ev": "tracking_packet",
++                "poll_timestamp_us": timestamp.as_micros() as u64,
++                "dt_ms": dt_ms,
++                "hands_present": hand_present,
++                "hand_valid_joints": hand_valid_joints,
++                "device_motion_count": motion_ids.len(),
++                "device_ids": motion_ids
++                    .iter()
++                    .map(|device_id| hand_debug::device_path(*device_id))
++                    .collect::<Vec<_>>(),
++                "has_body": tracking.body.is_some(),
++            }));
++        }
++
+         let controllers_config = {
+             let data_lock = SESSION_MANAGER.read();
+             data_lock
+@@ -427,9 +499,16 @@ pub fn tracking_loop(
+                 .and_then(|c| c.hand_tracking_interaction.as_option()),
+             &mut gestures_button_mapping_manager,
+         ) {
+-            if !device_motion_keys.contains(&*inp::HAND_LEFT_ID)
+-                && let Some(hand_skeleton) = tracking.hand_skeletons[0]
+-            {
++            if device_motion_keys.contains(&*inp::HAND_LEFT_ID) {
++                if tracking.hand_skeletons[0].is_some() {
++                    hand_debug::log_continuous("gesture_gate_left", json!({
++                        "cp": "2_gestures",
++                        "ev": "gesture_processing_skipped",
++                        "hand": "left",
++                        "reason": "hand_device_motion_present",
++                    }));
++                }
++            } else if let Some(hand_skeleton) = tracking.hand_skeletons[0] {
+                 ctx.events_sender
+                     .send(ServerCoreEvent::Buttons(
+                         hand_gestures::trigger_hand_gesture_actions(
+@@ -445,9 +524,16 @@ pub fn tracking_loop(
+                     ))
+                     .ok();
+             }
+-            if !device_motion_keys.contains(&*inp::HAND_RIGHT_ID)
+-                && let Some(hand_skeleton) = tracking.hand_skeletons[1]
+-            {
++            if device_motion_keys.contains(&*inp::HAND_RIGHT_ID) {
++                if tracking.hand_skeletons[1].is_some() {
++                    hand_debug::log_continuous("gesture_gate_right", json!({
++                        "cp": "2_gestures",
++                        "ev": "gesture_processing_skipped",
++                        "hand": "right",
++                        "reason": "hand_device_motion_present",
++                    }));
++                }
++            } else if let Some(hand_skeleton) = tracking.hand_skeletons[1] {
+                 ctx.events_sender
+                     .send(ServerCoreEvent::Buttons(
+                         hand_gestures::trigger_hand_gesture_actions(
+@@ -463,6 +549,12 @@ pub fn tracking_loop(
+                     ))
+                     .ok();
+             }
++        } else if tracking.hand_skeletons[0].is_some() || tracking.hand_skeletons[1].is_some() {
++            hand_debug::log_continuous("gesture_gate_config", json!({
++                "cp": "2_gestures",
++                "ev": "gesture_processing_skipped",
++                "reason": "hand_tracking_interaction_config_or_mapping_manager_missing",
++            }));
+         }
+ 
+         ctx.events_sender
+diff --git a/alvr/server_openvr/src/lib.rs b/alvr/server_openvr/src/lib.rs
+index dfec4482..e887d9cd 100644
+--- a/alvr/server_openvr/src/lib.rs
++++ b/alvr/server_openvr/src/lib.rs
+@@ -25,12 +25,13 @@ use alvr_common::{
+ use alvr_filesystem as afs;
+ use alvr_packets::{ButtonValue, Haptics};
+ use alvr_server_core::{
+-    HandType, ServerCoreContext, ServerCoreEvent, ServerNegotiatedStreamingConfig,
++    HandType, ServerCoreContext, ServerCoreEvent, ServerNegotiatedStreamingConfig, hand_debug,
+ };
+ use alvr_session::{
+     BodyTrackingSinkConfig, CodecType, ControllersConfig, ControllersEmulationMode,
+ };
+ use foveated_encoding::EyeTrackedFoveation;
++use serde_json::json;
+ use std::{
+     collections::VecDeque,
+     ffi::{CString, OsStr, c_char, c_void},
+@@ -235,6 +236,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
+         }
+ 
+         let mut last_resync = Instant::now();
++        let mut debug_last_egress_present: Option<(bool, bool, bool, bool, bool)> = None;
+         loop {
+             let event = match events_receiver.recv_timeout(Duration::from_millis(5)) {
+                 Ok(event) => event,
+@@ -454,6 +456,45 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
+                             vec![]
+                         };
+ 
++                        {
++                            let egress_present = (
++                                ffi_head_motion.deviceID != 0,
++                                ffi_left_controller_motion.is_some(),
++                                ffi_right_controller_motion.is_some(),
++                                ffi_left_hand_skeleton.is_some(),
++                                ffi_right_hand_skeleton.is_some(),
++                            );
++
++                            if debug_last_egress_present != Some(egress_present) {
++                                debug_last_egress_present = Some(egress_present);
++
++                                hand_debug::log_discrete(json!({
++                                    "cp": "2_egress",
++                                    "ev": "set_tracking_presence",
++                                    "head_motion": egress_present.0,
++                                    "left_controller_motion": egress_present.1,
++                                    "right_controller_motion": egress_present.2,
++                                    "left_hand_skeleton": egress_present.3,
++                                    "right_hand_skeleton": egress_present.4,
++                                    "tracked": tracked,
++                                    "use_separate_hand_trackers": use_separate_hand_trackers,
++                                    "predict_hand_skeleton": predict_hand_skeleton,
++                                }));
++                            }
++
++                            hand_debug::log_continuous("egress_tracking", json!({
++                                "cp": "2_egress",
++                                "ev": "set_tracking",
++                                "poll_timestamp_us": poll_timestamp.as_micros() as u64,
++                                "head_motion": egress_present.0,
++                                "left_controller_motion": egress_present.1,
++                                "right_controller_motion": egress_present.2,
++                                "left_hand_skeleton": egress_present.3,
++                                "right_hand_skeleton": egress_present.4,
++                                "body_tracker_count": ffi_body_tracker_motions.len(),
++                            }));
++                        }
++
+                         // There are two pairs of controllers/hand tracking devices registered in
+                         // OpenVR, two lefts and two rights. If enabled with use_separate_hand_trackers,
+                         // we select at runtime which device to use (selected for left and right hand
+@@ -473,6 +514,14 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
+                 }
+                 ServerCoreEvent::Buttons(entries) => {
+                     for entry in entries {
++                        hand_debug::log_button_entry(
++                            "egress",
++                            "2_egress",
++                            "set_button",
++                            "server_core_event",
++                            &entry,
++                        );
++
+                         let value = match entry.value {
+                             ButtonValue::Binary(value) => FfiButtonValue {
+                                 type_: FfiButtonType_BUTTON_TYPE_BINARY,
+@@ -739,6 +788,8 @@ extern "C" fn wait_for_vsync() {
+ pub extern "C" fn shutdown_driver() {
+     SERVER_CORE_CONTEXT.write().take();
+ 
++    hand_debug::shutdown();
++
+     // join driver threads so the dll isn't unloaded while they're still running
+     if let Some(handle) = EVENT_LOOP_HANDLE.lock().take() {
+         handle.join().ok();

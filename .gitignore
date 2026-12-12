@@ -1,0 +1,9 @@
+# Nested ALVR upstream clone and build artifacts
+ALVR/
+
+# Live telemetry capture logs
+*.jsonl
+
+# Windows / editor noise
+Thumbs.db
+.DS_Store
