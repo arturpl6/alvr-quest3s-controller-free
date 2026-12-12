@@ -35,9 +35,19 @@ In **ALVR Dashboard → Settings → Headset → Controllers**:
 ---
 
 ## Repository Contents
-- [`alvr_phase1b_telemetry.patch`](./alvr_phase1b_telemetry.patch) — Non-blocking dual-checkpoint Rust telemetry tap (JSONL + `127.0.0.1:9999` UDP) for `alvr_server_core` and `alvr_server_openvr`.
+- [`alvr_quest3s_hand_calibration.patch`](./alvr_quest3s_hand_calibration.patch) — Cumulative patch adding **Hand Joystick Auto-Calibration** (guided 2-phase calibration via Dashboard **Debug** tab, separate `joystick_range_vertical` for forward/backward scaling, and real-time `session.json` auto-save) + Phase 1B dual-checkpoint telemetry.
+- [`alvr_phase1b_telemetry.patch`](./alvr_phase1b_telemetry.patch) — Original Phase 1B dual-checkpoint Rust telemetry tap (JSONL + `127.0.0.1:9999` UDP) for `alvr_server_core` and `alvr_server_openvr`.
 - [`downloads/alvr_client_android.apk`](./downloads/alvr_client_android.apk) — Lockstep ALVR Nightly Android client APK (`v21.0.0-dev17+nightly.2026.12.11`, SHA-256 `3d1d48bf946d7e54dc0ab7ec6c17b1761578263f4422e50018fcc6add72938d1`).
 - [`PROMPT_FOR_ANTIGRAVITY_WINDOWS.md`](./PROMPT_FOR_ANTIGRAVITY_WINDOWS.md) — Windows build & Phase 1C/2 setup guide.
+
+---
+
+## Hand Joystick Auto-Calibration (Included in `alvr_quest3s_hand_calibration.patch`)
+1. Open **ALVR Dashboard → Debug** tab while connected in SteamVR (with **Hand skeleton: ON**, **SteamVR Input 2.0: OFF**, **Hand tracking interaction: ON**).
+2. Click **Auto-Calibrate Hand Joystick**:
+   - **Phase 1 (3.5s):** Hold a relaxed fist with your thumb resting naturally on the side of your index finger (captures neutral X/Y center offsets and resting jitter deadzone).
+   - **Phase 2 (5.5s):** Keep your fist closed and slide your thumb **LEFT, RIGHT, FORWARD, and BACKWARD** (captures independent `joystick_range` and `joystick_range_vertical`).
+3. Calibrated values are automatically saved to `session.json` and applied live without restarting SteamVR.
 
 ---
 
